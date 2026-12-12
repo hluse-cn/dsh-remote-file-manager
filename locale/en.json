@@ -1,0 +1,9 @@
+{
+  "meta": {
+    "title": "Remote file manager",
+    "description": "Browse and edit files on your server in a DSH sidebar tab; connection settings are configurable in the plugin settings."
+  },
+  "title": "Remote files",
+  "guideTitle": "Remote files",
+  "guideDesc": "Browse and edit server files"
+}
