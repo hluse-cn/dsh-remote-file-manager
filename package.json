@@ -1,7 +1,6 @@
 {
   "name": "@local/dsh-remote-file-manager",
   "version": "1.3.1",
-  "private": true,
   "type": "module",
   "exports": {
     ".": "./index.js",
