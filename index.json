@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "title": { "en": "HLuse DSH Plugins", "zh": "HLuse DSH 插件" },
+  "description": { "en": "Community DSH plugins by hluse-cn", "zh": "hluse-cn 的 DSH 社区插件" },
+  "metadata": {
+    "categories": {
+      "files": { "title": { "en": "Files", "zh": "文件管理" } }
+    },
+    "labels": {
+      "ssh": { "title": { "en": "SSH", "zh": "SSH" } },
+      "git": { "title": { "en": "Git", "zh": "Git" } }
+    }
+  },
+  "plugins": [
+    {
+      "name": "@local/dsh-remote-file-manager",
+      "title": { "en": "Remote File Manager", "zh": "远程文件管理" },
+      "description": { "en": "Browse server files over SSH and Git repositories in the DSH sidebar", "zh": "在 DSH 侧栏通过 SSH 浏览服务器文件、浏览 Git 仓库，支持多服务器与本地缓存" },
+      "icon": "icon.svg",
+      "author": "hluse-cn",
+      "homepage": "https://github.com/hluse-cn/dsh-remote-file-manager",
+      "repository": { "url": "https://github.com/hluse-cn/dsh-remote-file-manager" },
+      "metadata": {
+        "category": "files",
+        "labels": ["ssh", "git"]
+      },
+      "versions": [
+        {
+          "version": "1.3.1",
+          "publishTimestamp": 1765521000,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/hluse-cn/dsh-remote-file-manager",
+            "commit": "5255a83e20b146b8057cf1950dac3060fd0001de"
+          }
+        }
+      ]
+    }
+  ]
+}
