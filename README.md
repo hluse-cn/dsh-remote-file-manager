@@ -14,7 +14,7 @@ A [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) plugin that brings lo
 
 ## Installation
 
-Install this directory as a local bundle in your DSH profile (e.g. add it to your profile bundles and link it under `node_modules/@local/dsh-remote-file-manager`), then restart DSH.
+Install this directory as a local bundle in your DSH profile (e.g. add it to your profile bundles and link it under `node_modules/dsh-remote-file-manager`), then restart DSH.
 
 ## Configuration
 

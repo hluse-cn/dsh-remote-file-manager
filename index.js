@@ -2,7 +2,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { writeFileSync, unlinkSync, mkdirSync, existsSync, readdirSync, statSync, readFileSync, rmSync, chmodSync, renameSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve, sep, posix } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 
 // Tool definitions are plain objects; defineTool() is only a type helper in DSH.
@@ -44,7 +44,7 @@ function pickDir() {
  */
 export const Config = z.object({
   mode: z.string().default('alias').volatile(),
-  sshTarget: z.string().default('myserver').volatile(),
+  sshTarget: z.string().default('hluse').volatile(),
   host: z.string().default('').volatile(),
   port: z.number().default(22).volatile(),
   user: z.string().default('root').volatile(),
@@ -64,6 +64,8 @@ export const Config = z.object({
   gitAccountTokens: z.string().role('secret').default('{}').volatile(), // {id: token}
   gitCache: z.string().default('').volatile(),
   serverCache: z.string().default('').volatile(), // separate local cache dir for server file browsing
+  npmCache: z.string().default('').volatile(), // separate local cache dir for npm package browsing
+  npmToken: z.string().role('secret').default('').volatile(), // optional npm token for private packages
   gitExe: z.string().default('').volatile(), // optional full path to git.exe when git is not on PATH
 });
 
@@ -125,7 +127,8 @@ function configSpec(config) {
     servers: GET(config.servers, '[]'), serverPasswords: GET(config.serverPasswords, '{}'),
     repos: GET(config.repos, '[]'),
     gitAccounts: GET(config.gitAccounts, '[]'), gitAccountTokens: GET(config.gitAccountTokens, '{}'),
-    gitCache: GET(config.gitCache, ''), serverCache: GET(config.serverCache, ''), gitExe: GET(config.gitExe, ''),
+    gitCache: GET(config.gitCache, ''), serverCache: GET(config.serverCache, ''),
+    npmCache: GET(config.npmCache, ''), npmToken: GET(config.npmToken, ''), gitExe: GET(config.gitExe, ''),
   };
 }
 
@@ -217,6 +220,82 @@ function gitHost(url) {
   return m ? m[1].toLowerCase() : '';
 }
 
+/* ---------------- npm registry support (read-only package browser) ---------------- */
+
+/** Separate local cache root for npm package browsing. */
+function npmCacheDir(spec) {
+  const dir = (spec.npmCache || '').trim() || join(tmpdir(), 'rfm-npm-cache');
+  try { mkdirSync(dir, { recursive: true }); } catch {}
+  return dir;
+}
+
+/** Default npm registry; overridable per-request. */
+function npmRegistry(registryOverride) {
+  const base = String(registryOverride || '').trim();
+  return (base || 'https://registry.npmjs.org').replace(/\/$/, '');
+}
+
+/** npm package name from a repo url stored as "npm:<name>". */
+function npmPkgName(url) {
+  const m = String(url || '').match(/^npm:(.+)$/);
+  return m ? m[1] : '';
+}
+
+/** Fetch JSON from an npm-style registry with optional token. */
+async function npmFetch(url, token) {
+  const headers = { Accept: 'application/json' };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const r = await fetch(url, { headers });
+  const t = await r.text();
+  let d;
+  try { d = JSON.parse(t); } catch { throw new Error('npm registry 返回非 JSON: ' + t.slice(0, 160)); }
+  if (!r.ok) throw new Error('npm registry 错误 ' + r.status + ': ' + (d.message || t.slice(0, 160)));
+  return d;
+}
+
+/** Probe an exact package name in the registry (returns summary or null; 404 is normal). */
+async function npmProbe(pkg, registry, token) {
+  try {
+    const headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const r = await fetch(registry + '/' + encodeURIComponent(pkg).replace('%40', '@').replace('%2F', '/'), { headers });
+    if (!r.ok) return null;
+    const d = await r.json();
+    return {
+      name: d.name || pkg,
+      version: d['dist-tags'] && d['dist-tags'].latest || '',
+      description: d.description || '',
+      author: (d.author && (d.author.name || d.author)) || (d.publisher && d.publisher.username) || '',
+    };
+  } catch { return null; }
+}
+
+/** List published versions of a package: [{version, distTag, latest, time}]. */
+async function npmListVersions(pkg, registry, token) {
+  const d = await npmFetch(registry + '/' + encodeURIComponent(pkg).replace('%40', '@').replace('%2F', '/'), token);
+  const versions = d.versions || {};
+  const latest = d['dist-tags'] && d['dist-tags'].latest;
+  const times = d.time || {};
+  const out = Object.keys(versions).map(v => ({
+    version: v,
+    latest: v === latest,
+    time: times[v] || '',
+    deprecated: !!(versions[v] && versions[v].deprecated),
+    tarball: versions[v] && versions[v].dist && versions[v].dist.tarball,
+  }));
+  // Semver-ish descending: latest tag first, then by version string reverse (good enough for browsing).
+  out.sort((a, b) => (a.latest === b.latest ? (a.version < b.version ? 1 : -1) : (a.latest ? -1 : 1)));
+  return out;
+}
+
+/** Resolve a version's tarball URL (latest when no version given). */
+async function npmResolveTarball(pkg, version, registry, token) {
+  const d = await npmFetch(registry + '/' + encodeURIComponent(pkg).replace('%40', '@').replace('%2F', '/'), token);
+  const v = version && d.versions && d.versions[version] ? version : (d['dist-tags'] && d['dist-tags'].latest);
+  if (!v || !d.versions[v]) throw new Error('npm 包 ' + pkg + ' 没有版本 ' + (version || '(latest)'));
+  return { version: v, tarball: d.versions[v].dist && d.versions[v].dist.tarball };
+}
+
 /** Parse accounts (metadata only; tokens stay in the separate secret map). */
 function gitAccounts(spec) {
   let a = [];
@@ -263,7 +342,7 @@ function gitAccountById(spec, id) {
  * Verify a token directly (type + token + optional apiBase) and return account identity + repos.
  * Used by the "add account" flow so the user only supplies a token.
  */
-export async function gitVerifyToken(type, token, apiBase) {
+export async function gitVerifyToken(type, token, apiBase, username) {
   let url, headers = {}, userUrl, userHeaders = {}, userParser, parser;
   if (type === 'github') {
     url = 'https://api.github.com/user/repos?per_page=100&sort=updated';
@@ -288,7 +367,7 @@ export async function gitVerifyToken(type, token, apiBase) {
   } else if (type === 'gitea') {
     // Gitea self-hosted: /api/v1/user, /api/v1/user/repos. Token via Authorization: token <token>.
     const base = (apiBase || '').replace(/\/$/, '');
-    if (!base) throw new Error('Gitea 需要填写服务器地址，例如 https://git.example.com');
+    if (!base) throw new Error('Gitea 需要填写服务器地址，例如 https://git.hluse.cn');
     url = base + '/api/v1/user/repos?limit=100&sort=updated';
     userUrl = base + '/api/v1/user';
     if (token) { headers.Authorization = 'token ' + token; userHeaders.Authorization = 'token ' + token; }
@@ -298,6 +377,37 @@ export async function gitVerifyToken(type, token, apiBase) {
       cloneUrl: r.clone_url || (base + '/' + r.full_name + '.git'),
       branch: r.default_branch, private: !!r.private,
     }));
+  } else if (type === 'npm') {
+    // npm: verify token via whoami; list the account's published packages. Token optional for public search.
+    const base = (apiBase || 'https://registry.npmjs.org').replace(/\/$/, '');
+    const hint = String(username || apiBase || '').trim();
+    let account = {}, repos = [], lastErr = '';
+    if (token) {
+      try {
+        const d = await npmFetch(base + '/-/whoami', token);
+        const uname = d.username || hint;
+        account = { login: uname, name: 'npm:' + uname };
+        const up = await npmFetch(base + '/-/user/' + encodeURIComponent(uname) + '/package', token);
+        for (const name of Object.keys(up || {})) {
+          repos.push({ id: name, name, fullName: name, cloneUrl: 'npm:' + name, branch: '', private: up[name] === 'write' ? false : true });
+        }
+      } catch (e) { lastErr = e.message; }
+    }
+    if (!repos.length && hint) {
+      // Public fallback: search by author username.
+      try {
+        const q = hint.startsWith('author:') ? hint : 'author:' + hint;
+        const d = await npmFetch(base + '/-/v1/search?text=' + encodeURIComponent(q) + '&size=100', '');
+        for (const o of (d.objects || [])) {
+          const name = o.package && o.package.name;
+          if (!name) continue;
+          repos.push({ id: name, name, fullName: name, cloneUrl: 'npm:' + name, branch: (o.package.version || ''), private: false });
+        }
+        if (!account.login) account = { login: hint.replace(/^author:/, ''), name: 'npm 账户' };
+      } catch (e) { lastErr = lastErr || e.message; }
+    }
+    if (!account.login && !repos.length) throw new Error('npm 验证失败：' + (lastErr || '请填写 npm 用户名，或提供 token'));
+    return { account: account || {}, repos, note: repos.length ? '' : '未找到包：请确认用户名，或用 token 列出你有权限的包' };
   } else if (type === 'cnb') {
     let base = (apiBase || 'https://api.cnb.cool').replace(/\/$/, '');
     if (base.includes('/api/')) base = base.slice(0, base.indexOf('/api/'));
@@ -383,7 +493,7 @@ async function gitApiListRepos(spec, accountId) {
     parser = j => j.map(r => ({ id: String(r.id), name: r.name, fullName: r.path_with_namespace, cloneUrl: r.http_url_to_repo, branch: r.default_branch, private: r.visibility === 'private' }));
   } else if (type === 'gitea') {
     const base = (apiBase || '').replace(/\/$/, '');
-    if (!base) throw new Error('Gitea 需要填写服务器地址，例如 https://git.example.com');
+    if (!base) throw new Error('Gitea 需要填写服务器地址，例如 https://git.hluse.cn');
     url = base + '/api/v1/user/repos?limit=100&sort=updated';
     if (token) headers.Authorization = 'token ' + token;
     parser = j => (Array.isArray(j) ? j : []).map(r => ({
@@ -391,6 +501,25 @@ async function gitApiListRepos(spec, accountId) {
       cloneUrl: r.clone_url || (base + '/' + r.full_name + '.git'),
       branch: r.default_branch, private: !!r.private,
     }));
+  } else if (type === 'npm') {
+    const base = (apiBase || 'https://registry.npmjs.org').replace(/\/$/, '');
+    const hint = String(username || '').trim();
+    let out = [];
+    if (token) {
+      try {
+        const who = await npmFetch(base + '/-/whoami', token);
+        const uname = who.username || hint;
+        const up = await npmFetch(base + '/-/user/' + encodeURIComponent(uname) + '/package', token);
+        out = Object.keys(up || {}).map(name => ({ id: name, name, fullName: name, cloneUrl: 'npm:' + name, branch: '', private: false }));
+      } catch {}
+    }
+    if (!out.length && hint) {
+      const q = hint.startsWith('author:') ? hint : 'author:' + hint;
+      const d = await npmFetch(base + '/-/v1/search?text=' + encodeURIComponent(q) + '&size=100', '');
+      out = (d.objects || []).map(o => ({ id: o.package.name, name: o.package.name, fullName: o.package.name, cloneUrl: 'npm:' + o.package.name, branch: o.package.version || '', private: false })).filter(x => x.name);
+    }
+    if (!out.length) throw new Error('未找到 npm 包（检查用户名 / token）');
+    return out;
   } else if (type === 'cnb') {
     // CNB Open API: scan several endpoint/auth variants; the exact scheme is not officially documented.
     let base = (apiBase || 'https://api.cnb.cool').replace(/\/$/, '');
@@ -562,6 +691,53 @@ function moveDir(from, to) {
   }
 }
 
+/** Download an npm tarball and extract it into dir (flat, stripping the leading package/). */
+async function npmDownload(pkg, version, registry, token, dir) {
+  const { version: ver, tarball } = await npmResolveTarball(pkg, version, registry, token);
+  const marker = join(dir, '.npm-package.json');
+  // Already cached this exact version?
+  try {
+    const m = JSON.parse(readFileSync(marker, 'utf8'));
+    if (m.version === ver && existsSync(join(dir, 'package.json'))) return ver;
+  } catch {}
+  rmrf(dir);
+  mkdirSync(dir, { recursive: true });
+  const headers = {};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const r = await fetch(tarball, { headers });
+  if (!r.ok) throw new Error('下载 npm tarball 失败: HTTP ' + r.status);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const tgz = join(dir, '.pkg.tgz');
+  writeFileSync(tgz, buf);
+  try {
+    execFileSync('tar', ['-xzf', tgz, '-C', dir, '--strip-components=1'], { timeout: 120000, windowsHide: true, stdio: 'pipe' });
+  } catch (e) {
+    // fallback: extract without strip then move package/* up
+    try { execFileSync('tar', ['-xzf', tgz, '-C', dir], { timeout: 120000, windowsHide: true, stdio: 'pipe' });
+      const sub = join(dir, 'package');
+      if (existsSync(sub)) for (const n of readdirSync(sub)) {
+        const src = join(sub, n), dst = join(dir, n);
+        try { renameSync(src, dst); } catch { copyDir(src, dst); }
+      }
+      rmrf(sub);
+    } catch (e2) { throw new Error('解压 npm 包失败: ' + (e2.stderr ? String(e2.stderr) : e2.message)); }
+  }
+  try { unlinkSync(tgz); } catch {}
+  writeFileSync(marker, JSON.stringify({ pkg, version: ver, registry }), 'utf8');
+  return ver;
+}
+
+/** Cache dir for one package (options: {pkg, version, registry, token}). */
+async function npmEnsure(opts, spec) {
+  const pkg = String(opts.pkg || '').trim();
+  if (!pkg) throw new Error('缺少包名');
+  const key = pkg.replace(/[^\w.-]/g, '_') + '__' + String(opts.version || 'latest').replace(/[^\w.-]/g, '_');
+  const dir = join(npmCacheDir(spec), key);
+  const registry = npmRegistry(opts.registry);
+  const ver = await npmDownload(pkg, opts.version || '', registry, opts.token || '', dir);
+  return { dir, version: ver };
+}
+
 /** Clone or update a repo into the local cache; return its working dir. */
 function gitEnsure(repo, token, spec, force) {
   const dir = join(gitCacheDir(spec), repo.id.replace(/[^\w.-]/g, '_'));
@@ -657,8 +833,12 @@ async function remote(cmd, conn) {
 }
 
 function safePath(p, root) {
-  if (typeof p !== 'string' || !p) p = root;
-  return p === root || p.startsWith(root + '/') ? p : root;
+  // Path semantics are POSIX (the remote host is Linux); never use node:path.resolve
+  // here — on Windows it turns "/home/wwwroot/x" into "C:\home\wwwroot\x".
+  const rootAbs = posix.resolve(String(root || '/'));
+  if (typeof p !== 'string' || !p) return rootAbs;
+  const abs = p.startsWith('/') ? posix.resolve(p) : posix.resolve(rootAbs, p);
+  return abs === rootAbs || abs.startsWith(rootAbs + '/') ? abs : rootAbs;
 }
 
 function q(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
@@ -677,7 +857,7 @@ export function apply(ctx, config) {
   // Tell the agent how to reuse the configured connections.
   ctx.inject(['systemPrompt'], (promptCtx) => promptCtx.effect(() => promptCtx.systemPrompt.section({
     name: 'remote-file-manager',
-    text: 'Remote File Manager is configured in this profile. When the user asks about their server or Git repositories without specifying connection details, call rfm_connections first to discover the configured server webroot and Git accounts/repos, then use rfm_server_files / rfm_server_write / rfm_git_files. Never ask the user for host, token, webroot, or repo URL that rfm_connections can provide.',
+    text: 'Remote File Manager is configured in this profile with ready-to-use SSH servers, Git accounts and npm registries. Whenever a task involves a remote server / VPS / host, SSH, deploying, server files or logs, nginx/systemd/docker, Git repositories, or npm packages — even if the user never says "server" explicitly — call rfm_connections first to discover the configured connections, then use rfm_exec (run remote commands), rfm_server_files / rfm_server_write (files under webroot), and rfm_git_files. Prefer these over local ssh or guessing connection details. Never ask the user for host, IP, port, token, webroot, alias, or repo URL that rfm_connections can provide.',
   }), 'rfm.prompt'));
 
   // Agent tools: let chat tasks reuse the connections configured in this plugin.
@@ -690,7 +870,7 @@ export function apply(ctx, config) {
       const root = conn.webroot;
       if (action === 'list') {
         const dir = safePath(path || root, root);
-        const out = await remote('python3 - ' + q(dir) + ' <<\'PY\'\nimport os,json\nfor n in sorted(os.listdir(".")):\n print(json.dumps({"name":n,"type":"dir" if os.path.isdir(n) else "file"}))\nPY', conn);
+        const out = await remote('python3 - ' + q(dir) + ' <<\'PY\'\nimport os,json,sys\nd=sys.argv[1] if len(sys.argv)>1 else "."\nfor n in sorted(os.listdir(d)):\n print(json.dumps({"name":n,"type":"dir" if os.path.isdir(os.path.join(d,n)) else "file"}))\nPY', conn);
         try {
           return out.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
         } catch { return out; }
@@ -760,6 +940,25 @@ export function apply(ctx, config) {
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
       async execute(args) {
         return await serverOp('write', args.path, args.content, args.serverId);
+      },
+    }));
+
+    toolCtx.tools.register(defineTool({
+      name: 'rfm_exec',
+      description: 'Execute a shell command on a configured remote server via SSH and return stdout/stderr. Use rfm_connections first to pick a server id; omit serverId for the default connection. Use this for anything beyond simple file browsing: reading config outside webroot (e.g. /etc), inspecting logs, checking services/ports, nginx/systemd/docker operations. Commands run as the SSH user, so be careful with destructive commands.',
+      parameters: {
+        command: { type: 'string', required: true, description: 'Shell command to run on the remote host (bash -s).' },
+        serverId: { type: 'string', description: 'Optional server id from rfm_connections. Omit to use the default/first server.' },
+      },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) {
+        const conn = connectionFor(spec(), args.serverId);
+        const r = await sshRun(String(args.command || ''), conn);
+        const parts = [];
+        if (r.out) parts.push(r.out.replace(/\n$/, ''));
+        if (r.err) parts.push('[stderr] ' + r.err.replace(/\n$/, ''));
+        parts.push('[exit ' + r.code + ']');
+        return parts.join('\n');
       },
     }));
 
@@ -846,6 +1045,93 @@ export function apply(ctx, config) {
             return;
           }
 
+          // ---- npm package browser actions ----
+          if (action === 'npmConfig') {
+            const sp = configSpec(config);
+            json(res, { ok: true, registry: npmRegistry(''), cacheDir: npmCacheDir(sp), hasToken: !!sp.npmToken });
+            return;
+          }
+          if (action === 'npmSearch') {
+            const sp = configSpec(config);
+            const registry = npmRegistry(args.registry);
+            const token = String(args.token || sp.npmToken || '');
+            const q = String(args.query || '').trim();
+            if (!q) { json(res, { ok: true, packages: [] }); return; }
+            const ql = q.toLowerCase();
+            // Exact package name (or scoped/prefixed variant) must always rank first, even for
+            // low-download packages that npm's relevance search never returns on page 1.
+            const probes = [];
+            for (const cand of [q, '@' + q.replace(/^@/, '')]) {
+              const p = await npmProbe(cand, registry, token);
+              if (p) probes.push(p);
+            }
+            const d = await npmFetch(registry + '/-/v1/search?text=' + encodeURIComponent(q) + '&size=' + (Number(args.size) || 30), token);
+            const searched = (d.objects || []).map(o => ({
+              name: o.package && o.package.name, version: o.package && o.package.version,
+              description: o.package && o.package.description,
+              author: o.package && ((o.package.author && o.package.author.name) || o.package.publisher && o.package.publisher.username || ''),
+            })).filter(x => x.name);
+            const seen = new Set();
+            const packages = [];
+            for (const p of probes) { if (!seen.has(p.name)) { seen.add(p.name); packages.push(p); } }
+            for (const p of searched) {
+              if (seen.has(p.name)) continue;
+              seen.add(p.name);
+              packages.push(p);
+            }
+            json(res, { ok: true, total: d.total, packages });
+            return;
+          }
+          if (action === 'npmVersions') {
+            const sp = configSpec(config);
+            const registry = npmRegistry(args.registry);
+            const versions = await npmListVersions(String(args.pkg || ''), registry, String(args.token || sp.npmToken || ''));
+            json(res, { ok: true, versions });
+            return;
+          }
+          if (action === 'npmLoad') {
+            const sp = configSpec(config);
+            const loaded = await npmEnsure({
+              pkg: args.pkg, version: args.version, registry: args.registry, token: String(args.token || sp.npmToken || ''),
+            }, sp);
+            json(res, { ok: true, version: loaded.version, dir: loaded.dir });
+            return;
+          }
+          if (action === 'npmList') {
+            const sp = configSpec(config);
+            const key = String(args.pkg || '').replace(/[^\w.-]/g, '_') + '__' + String(args.version || 'latest').replace(/[^\w.-]/g, '_');
+            const dir = join(npmCacheDir(sp), key);
+            json(res, { ok: true, items: gitList(dir, String(args.path || '')) });
+            return;
+          }
+          if (action === 'npmRead') {
+            const sp = configSpec(config);
+            const key = String(args.pkg || '').replace(/[^\w.-]/g, '_') + '__' + String(args.version || 'latest').replace(/[^\w.-]/g, '_');
+            const dir = join(npmCacheDir(sp), key);
+            const base = resolve(dir);
+            const target = resolve(base, String(args.path || ''));
+            if (target !== base && !target.startsWith(base + sep)) throw new Error('路径超出范围');
+            if (!existsSync(target) || !statSync(target).isFile()) throw new Error('不是文件');
+            if (statSync(target).size > 2 * 1024 * 1024) throw new Error('文件超过 2MB，无法在线查看');
+            json(res, { ok: true, content: readFileSync(target, 'utf8') });
+            return;
+          }
+          if (action === 'npmCacheInfo') {
+            const sp = configSpec(config);
+            const dir = npmCacheDir(sp);
+            let bytes = 0, files = 0;
+            try { const walk = d => { for (const n of readdirSync(d)) { const f = join(d, n), s = statSync(f); if (s.isDirectory()) walk(f); else { bytes += s.size; files++; } } }; walk(dir); } catch {}
+            json(res, { ok: true, dir, files, bytes });
+            return;
+          }
+          if (action === 'npmCacheClear') {
+            const sp = configSpec(config);
+            const dir = npmCacheDir(sp);
+            rmrf(dir); mkdirSync(dir, { recursive: true });
+            json(res, { ok: true, dir });
+            return;
+          }
+
           // ---- Git (read-only) actions ----
           if (action === 'gitCacheInfo') {
             const sp = configSpec(config);
@@ -877,7 +1163,7 @@ export function apply(ctx, config) {
             return;
           }
           if (action === 'gitVerify') {
-            const result = await gitVerifyToken(String(args.type || 'github'), String(args.token || ''), String(args.apiBase || ''));
+            const result = await gitVerifyToken(String(args.type || 'github'), String(args.token || ''), String(args.apiBase || ''), String(args.username || ''));
             json(res, { ok: true, account: result.account, repos: result.repos, note: result.note || '' });
             return;
           }

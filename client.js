@@ -1,6 +1,6 @@
 // Client half: a remote-files sidebar tab backed by the Host's /_remote_files route.
 window.__ModuleLoader__.load({
-  id: '@local/dsh-remote-file-manager',
+  id: 'dsh-remote-file-manager',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
@@ -80,10 +80,10 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
 .rfm-git-account,.rfm-git-repo{display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:4px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:6px}
 .rfm-git-account .rfm-name,.rfm-git-repo .rfm-name{flex:1;min-width:0}
 `;
-    const TAG = '@local/dsh-remote-file-manager/rfm.css';
+    const TAG = 'dsh-remote-file-manager/rfm.css';
     if (typeof document !== 'undefined' && !document.querySelector('style[data-plugin-css=' + JSON.stringify(TAG) + ']')) {
       const s = document.createElement('style');
-      s.dataset.plugin = '@local/dsh-remote-file-manager';
+      s.dataset.plugin = 'dsh-remote-file-manager';
       s.dataset.pluginCss = TAG;
       s.textContent = css;
       document.head.appendChild(s);
@@ -132,7 +132,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
             else load(DEFAULT_ROOT, '');
             if (c) {
               const label = c.mode === 'alias'
-                ? (c.sshTarget || 'myserver')
+                ? (c.sshTarget || 'hluse')
                 : ((c.user || 'root') + '@' + (c.host || '') + ':' + (c.port || 22));
               setTarget(label);
             }
@@ -615,7 +615,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         (naType === 'gitlab' || naType === 'cnb' || naType === 'gitea') ? h('label', { className: 'rfm-field' },
           h('span', null, '服务器地址（自建 Git 必填）'),
           h('input', { value: naApi,
-            placeholder: naType === 'gitea' ? 'https://git.example.com' : (naType === 'gitlab' ? 'https://gitlab.com' : 'https://api.cnb.cool'),
+            placeholder: naType === 'gitea' ? 'https://git.hluse.cn' : (naType === 'gitlab' ? 'https://gitlab.com' : 'https://api.cnb.cool'),
             onChange: e => setNaApi(e.target.value) }),
         ) : null,
         h('label', { className: 'rfm-field' },
@@ -725,6 +725,215 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
 
     // Folder icon matching the plugin's icon.svg (blue folder), used in the Settings nav.
     // Two sub-tabs inside one panel: server files / Git repositories.
+    // ---------------- npm package browser (read-only, with version switch) ----------------
+    function NpmBrowser() {
+      const [query, setQuery] = useState('');
+      const [results, setResults] = useState([]);
+      const [searched, setSearched] = useState(false);
+      const [pkg, setPkg] = useState('');
+      const [versions, setVersions] = useState([]);
+      const [version, setVersion] = useState('');
+      const [path, setPath] = useState('');
+      const [items, setItems] = useState([]);
+      const [file, setFile] = useState(null);
+      const [content, setContent] = useState('');
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+      const [loadedDir, setLoadedDir] = useState('');
+
+      const search = async () => {
+        if (!query.trim()) return;
+        setLoading(true); setError(''); setSearched(true);
+        try {
+          const r = await api('npmSearch', { query: query.trim() });
+          if (!r.ok) throw new Error(r.error);
+          setResults(r.packages || []);
+        } catch (e) { setError(e.message); }
+        setLoading(false);
+      };
+
+      const openPkg = async (name, ver) => {
+        setLoading(true); setError(''); setPkg(name); setFile(null); setPath('');
+        try {
+          const vr = await api('npmVersions', { pkg: name });
+          if (!vr.ok) throw new Error(vr.error);
+          const list = vr.versions || [];
+          setVersions(list);
+          const chosen = ver || (list.find(v => v.latest) || list[0] || {}).version || '';
+          setVersion(chosen);
+          if (chosen) await loadPkg(name, chosen);
+        } catch (e) { setError(e.message); }
+        setLoading(false);
+      };
+
+      const loadPkg = async (name, ver) => {
+        setLoading(true); setError('');
+        try {
+          const lr = await api('npmLoad', { pkg: name, version: ver });
+          if (!lr.ok) throw new Error(lr.error);
+          setLoadedDir(lr.dir);
+          setVersion(lr.version || ver);
+          const dir = await api('npmList', { pkg: name, version: lr.version || ver, path: '' });
+          if (!dir.ok) throw new Error(dir.error);
+          setItems(dir.items || []); setPath('');
+        } catch (e) { setError(e.message); }
+        setLoading(false);
+      };
+
+      const switchVersion = async (v) => { setVersion(v); await loadPkg(pkg, v); };
+
+      const openDir = async (name) => {
+        const p = (path ? path + '/' : '') + name;
+        setLoading(true); setError('');
+        try { const r = await api('npmList', { pkg, version, path: p }); if (!r.ok) throw new Error(r.error); setPath(p); setItems(r.items || []); }
+        catch (e) { setError(e.message); }
+        setLoading(false);
+      };
+      const up = async () => {
+        const i = path.lastIndexOf('/'); const p = i < 0 ? '' : path.slice(0, i);
+        setLoading(true); setError('');
+        try { const r = await api('npmList', { pkg, version, path: p }); if (!r.ok) throw new Error(r.error); setPath(p); setItems(r.items || []); }
+        catch (e) { setError(e.message); }
+        setLoading(false);
+      };
+      const openFile = async (name) => {
+        const p = (path ? path + '/' : '') + name;
+        setLoading(true); setError('');
+        try { const r = await api('npmRead', { pkg, version, path: p }); if (!r.ok) throw new Error(r.error); setFile(p); setContent(r.content || ''); }
+        catch (e) { setError(e.message); }
+        setLoading(false);
+      };
+
+      if (file !== null) {
+        return h('div', { className: 'rfm-root' },
+          h('div', { className: 'rfm-bar' },
+            h('button', { className: 'rfm-btn', onClick: () => setFile(null) }, '← 返回'),
+            h('span', { className: 'rfm-name' }, pkg + '@' + version + ' · ' + file),
+          ),
+          h('textarea', { className: 'rfm-git-ro', value: content, readOnly: true, spellCheck: false }),
+        );
+      }
+
+      return h('div', { className: 'rfm-root' },
+        h('div', { className: 'rfm-bar' },
+          h('input', { className: 'rfm-path', value: query, placeholder: '搜索 npm 包，例如 dsh-remote-file-manager',
+            onChange: e => setQuery(e.target.value), onKeyDown: e => { if (e.key === 'Enter') search(); }, spellCheck: false }),
+          h('button', { className: 'rfm-btn pri', onClick: search, disabled: loading }, loading ? '搜索中…' : '搜索'),
+        ),
+        error ? h('div', { className: 'rfm-msg' }, error) : null,
+
+        !pkg ? h('div', { className: 'rfm-list' },
+          searched && !loading && results.length === 0 ? h('div', { className: 'rfm-meta', style: { padding: 16 } }, '没有找到匹配的包') : null,
+          results.map(p => h('div', { className: 'rfm-row', key: p.name, onClick: () => openPkg(p.name, p.version) },
+            h('span', { className: 'rfm-ic' }, '📦'),
+            h('span', { className: 'rfm-name', title: p.description || p.name }, p.name + '（' + p.version + '）'),
+            h('span', { className: 'rfm-meta' }, p.author || ''),
+          )),
+        ) : h('div', { className: 'rfm-root' },
+          h('div', { className: 'rfm-bar' },
+            h('button', { className: 'rfm-btn', onClick: () => { setPkg(''); setVersions([]); } }, '← 返回搜索'),
+            h('span', { className: 'rfm-name' }, pkg),
+            versions.length ? h('select', { className: 'rfm-select', value: version, onChange: e => switchVersion(e.target.value), title: '切换版本' },
+              versions.map(v => h('option', { key: v.version, value: v.version }, v.version + (v.latest ? '（latest）' : '') + (v.deprecated ? '（已弃用）' : ''))),
+            ) : null,
+          ),
+          loadedDir ? h('div', { className: 'rfm-conn', title: loadedDir }, '本地缓存：' + loadedDir) : null,
+          h('div', { className: 'rfm-bar' },
+            h('button', { className: 'rfm-btn', onClick: up }, '↑ 上级'),
+            h('span', { className: 'rfm-name' }, path || '(包根目录)'),
+          ),
+          h('div', { className: 'rfm-list' },
+            loading ? h('div', { className: 'rfm-meta' }, '加载中…') : null,
+            path ? h('div', { className: 'rfm-row', onClick: up }, h('span', { className: 'rfm-ic' }, '📁'), h('span', { className: 'rfm-name' }, '..')) : null,
+            items.map(it => h('div', { className: 'rfm-row', key: it.name,
+              onClick: () => it.type === 'dir' ? openDir(it.name) : openFile(it.name) },
+              h('span', { className: 'rfm-ic' }, it.type === 'dir' ? '📁' : '📄'),
+              h('span', { className: 'rfm-name', title: it.name }, it.name),
+              h('span', { className: 'rfm-meta' }, it.type === 'dir' ? '' : fmtSize(it.size)),
+            )),
+          ),
+        ),
+      );
+    }
+
+    function NpmSettings(props) {
+      const form = props.form;
+      const [registry, setRegistry] = useState('https://registry.npmjs.org');
+      const [npmCache, setNpmCache] = useState('');
+      const [cacheInfo, setCacheInfo] = useState(null);
+      const [token, setToken] = useState('');
+      const [hasToken, setHasToken] = useState(false);
+      const [msg, setMsg] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      const loadCache = useCallback(async () => {
+        try { const r = await api('npmCacheInfo', {}); if (r.ok) setCacheInfo(r); } catch {}
+      }, []);
+
+      useEffect(() => {
+        api('npmConfig', {}).then(r => { if (r.ok) { setRegistry(r.registry || 'https://registry.npmjs.org'); setHasToken(!!r.hasToken); } }).catch(() => {});
+        loadCache();
+      }, [loadCache]);
+
+      useEffect(() => {
+        if (!form) return;
+        const sync = () => { const v = form.getSnapshot().value || {}; setNpmCache(v.npmCache || ''); };
+        sync(); return form.subscribe(sync);
+      }, [form]);
+
+      const pickCache = async () => {
+        try { const r = await fetch('/_remote_files?action=pickdir', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); const d = await r.json(); if (d && d.ok && d.path) setNpmCache(d.path); }
+        catch (e) { setMsg('选择目录失败: ' + (e && e.message || e)); }
+      };
+
+      const save = async () => {
+        if (!form) { setMsg('当前环境无法读取配置'); return; }
+        setBusy(true); setMsg('');
+        try {
+          const ops = [{ op: 'set', path: ['npmCache'], value: npmCache }];
+          if (token.trim()) ops.push({ op: 'set', path: ['npmToken'], value: token.trim() });
+          const ok = await form.mutate(ops);
+          setMsg(ok ? '✓ 已保存（token 留空表示沿用原值）' : '保存失败');
+          if (ok) { setToken(''); await loadCache(); }
+        } catch (e) { setMsg('保存失败: ' + e.message); }
+        setBusy(false);
+      };
+
+      const clearCache = async () => {
+        if (!window.confirm('确定清空 npm 包缓存？')) return;
+        try { await api('npmCacheClear', {}); setMsg('✓ npm 缓存已清空'); await loadCache(); }
+        catch (e) { setMsg('清理失败: ' + e.message); }
+      };
+
+      return h('section', { className: 'rfm-settings' },
+        h('h2', null, 'npm 包浏览'),
+        h('p', { className: 'rfm-settings-desc' }, '在侧栏「npm 包」标签页搜索并只读浏览 registry 上的包，可切换版本。公开包无需 token。'),
+        h('label', { className: 'rfm-field' },
+          h('span', null, 'Registry 地址'),
+          h('input', { value: registry, placeholder: 'https://registry.npmjs.org', onChange: e => setRegistry(e.target.value), spellCheck: false }),
+          h('small', null, '当前仅用于显示；实际查询走默认 registry。可填 https://registry.npmmirror.com（国内镜像）。'),
+        ),
+        h('label', { className: 'rfm-field' },
+          h('span', null, 'Token（可选，私有包用；secret，不回显）'),
+          h('input', { type: 'password', value: token, placeholder: hasToken ? '已保存，留空沿用' : '粘贴 npm token', onChange: e => setToken(e.target.value) }),
+        ),
+        h('h3', null, 'npm 本地缓存目录'),
+        h('label', { className: 'rfm-field' },
+          h('span', null, '缓存目录（留空用系统临时目录 rfm-npm-cache）'),
+          h('div', { className: 'rfm-inputrow' },
+            h('input', { value: npmCache, placeholder: '例如 D:\\cache\\npm', onChange: e => setNpmCache(e.target.value), spellCheck: false }),
+            h('button', { type: 'button', className: 'rfm-btn', onClick: pickCache }, '浏览…'),
+          ),
+        ),
+        h('div', { className: 'rfm-actions' },
+          h('button', { className: 'rfm-btn pri', onClick: save, disabled: busy }, busy ? '保存中…' : '保存'),
+          h('button', { className: 'rfm-btn danger', onClick: clearCache }, '清理缓存'),
+        ),
+        h('p', { className: 'rfm-meta' }, cacheInfo ? ('实际目录：' + cacheInfo.dir + ' · ' + cacheInfo.files + ' 个文件 · ' + (cacheInfo.bytes / 1048576).toFixed(1) + ' MB') : '读取缓存信息…'),
+        msg ? h('span', { className: 'rfm-settings-msg' }, msg) : null,
+      );
+    }
+
     function SubTabs({ view, onChange }) {
       const tab = (key, label) => h('button', {
         className: 'rfm-subtab' + (view === key ? ' active' : ''),
@@ -733,6 +942,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       return h('div', { className: 'rfm-subtabs' },
         tab('server', '🖥️ 服务器文件'),
         tab('git', '📦 Git 仓库'),
+        tab('npm', '📦 npm 包'),
       );
     }
 
@@ -742,7 +952,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       return h('div', { className: 'rfm-app' },
         h(SubTabs, { view, onChange: setView }),
         h('div', { className: 'rfm-app-body' },
-          view === 'server' ? h(RemoteFilesBody) : h(GitBrowser),
+          view === 'server' ? h(RemoteFilesBody) : (view === 'git' ? h(GitBrowser) : h(NpmBrowser)),
         ),
       );
     }
@@ -753,7 +963,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       return h('div', { className: 'rfm-app rfm-settings-app' },
         h(SubTabs, { view, onChange: setView }),
         h('div', { className: 'rfm-app-body rfm-settings-scroll' },
-          view === 'server' ? h(RemoteFilesSettings, props) : h(GitSettings, props),
+          view === 'server' ? h(RemoteFilesSettings, props) : (view === 'git' ? h(GitSettings, props) : h(NpmSettings, props)),
         ),
       );
     }
@@ -775,7 +985,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       authMode: '认证方式',
       modeAlias: '别名（~/.ssh/config）', modeKey: '私钥', modePassword: '账号密码',
       sshTarget: 'SSH 别名',
-      sshHint: '填写本机 ~/.ssh/config 里配置的别名（如 myserver）。配置方法：在 ~/.ssh/config 中添加 "Host myserver\\n  HostName 你的服务器IP\\n  User root\\n  IdentityFile ~/.ssh/你的私钥"，并把公钥放到服务器 ~/.ssh/authorized_keys，即可免密连接。',
+      sshHint: '填写本机 ~/.ssh/config 里配置的别名（如 hluse）。配置方法：在 ~/.ssh/config 中添加 "Host hluse\\n  HostName 你的服务器IP\\n  User root\\n  IdentityFile ~/.ssh/你的私钥"，并把公钥放到服务器 ~/.ssh/authorized_keys，即可免密连接。',
       host: '主机地址（必填）', hostHint: '必填。服务器 IP 或域名。',
       port: '端口（必填）', user: '用户名（必填）',
       privateKey: '私钥路径（必填）', privateKeyHint: '必填。本机私钥文件绝对路径，可点「浏览」选择。私钥须与服务器上 authorized_keys 里的公钥配对。',
@@ -793,7 +1003,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       const form = props.form;
       const [snap, setSnap] = useState(form ? form.getSnapshot() : null);
       const [f, setF] = useState({
-        name: '', mode: 'alias', sshTarget: 'myserver', host: '', port: 22, user: 'root',
+        name: '', mode: 'alias', sshTarget: 'hluse', host: '', port: 22, user: 'root',
         privateKey: '', password: '', webroot: '/home/wwwroot',
       });
       const [msg, setMsg] = useState('');
@@ -923,7 +1133,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
           setSnap(s);
           const v = s.value || {};
           setF(prev => ({
-            name: prev.name || '', mode: v.mode || 'alias', sshTarget: v.sshTarget || 'myserver', host: v.host || '',
+            name: prev.name || '', mode: v.mode || 'alias', sshTarget: v.sshTarget || 'hluse', host: v.host || '',
             port: v.port || 22, user: v.user || 'root', privateKey: v.privateKey || '',
             password: '', // never echo a saved password back into the input
             webroot: v.webroot || '/home/wwwroot',
@@ -946,7 +1156,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
 
       const collect = () => {
         const out = {
-          mode: f.mode, sshTarget: f.sshTarget || 'myserver', host: f.host || '',
+          mode: f.mode, sshTarget: f.sshTarget || 'hluse', host: f.host || '',
           port: Number(f.port) || 22, user: f.user || 'root', privateKey: f.privateKey || '',
           webroot: f.webroot || '/home/wwwroot',
         };
@@ -1023,17 +1233,17 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
           ),
         ),
         f.mode === 'alias' ? h('div', null,
-          field(L.sshTarget, 'sshTarget', 'myserver', '~/.ssh/config 里配置的别名，例如 myserver。'),
+          field(L.sshTarget, 'sshTarget', 'hluse', '~/.ssh/config 里配置的别名，例如 hluse。'),
           h('pre', { className: 'rfm-hintbox' },
             '# 在 ~/.ssh/config 中添加：\n' +
-            'Host myserver\n' +
+            'Host hluse\n' +
             '  HostName 你的服务器IP\n' +
             '  User root\n' +
             '  IdentityFile ~/.ssh/你的私钥\n\n' +
             '# 并把公钥内容追加到服务器的 ~/.ssh/authorized_keys\n' +
-            '# 配好后此处填 myserver，点「测试连接」验证。'),
+            '# 配好后此处填 hluse，点「测试连接」验证。'),
         ) : null,
-        f.mode !== 'alias' ? field(L.host, 'host', '例如 192.0.2.1', L.hostHint) : null,
+        f.mode !== 'alias' ? field(L.host, 'host', '例如 120.27.238.122', L.hostHint) : null,
         f.mode !== 'alias' ? h('div', { className: 'rfm-row2' },
           field(L.port, 'port', '22', '', 'number'),
           field(L.user, 'user', 'root', ''),
@@ -1076,7 +1286,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
     return {
       inject: ['slots', 'sidebarRightTabs', 'locale', 'configForms'],
       apply(ctx) {
-        const id = '@local/dsh-remote-file-manager';
+        const id = 'dsh-remote-file-manager';
         ctx.effect(() => ctx.locale.register(NS, dict), 'rfm.locale');
         const t = ctx.locale.bind(NS);
         ctx.effect(() => ctx.sidebarRightTabs.register({

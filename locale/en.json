@@ -1,7 +1,8 @@
 {
   "meta": {
-    "title": "Remote file manager",
-    "description": "Browse and edit files on your server in a DSH sidebar tab; connection settings are configurable in the plugin settings."
+    "title": "Remote File Manager",
+    "description": "Browse and edit server files over SSH and Git repositories in the DSH sidebar, with multi-server support and independent local caches.",
+    "detail": "docs/DETAIL.en.md"
   },
   "title": "Remote files",
   "guideTitle": "Remote files",

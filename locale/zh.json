@@ -1,7 +1,8 @@
 {
   "meta": {
     "title": "远程文件管理",
-    "description": "在 DSH 侧栏标签页中浏览和编辑服务器上的文件，连接参数可在插件设置中配置。"
+    "description": "在 DSH 侧栏通过 SSH 浏览和编辑服务器文件、浏览 Git 仓库，支持多服务器与独立本地缓存。",
+    "detail": "docs/DETAIL.zh.md"
   },
   "title": "远程文件",
   "guideTitle": "远程文件",
