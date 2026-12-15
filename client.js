@@ -152,9 +152,10 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
 
       const go = (p) => { load(p || root, activeServer); };
       const up = () => {
-        if (path === root) return;
-        const i = path.lastIndexOf('/');
-        go(i <= root.length - 1 ? root : path.slice(0, i));
+        // No access boundary: walk all the way up to "/" (root is only a starting dir).
+        if (path === '/' || path === '') return;
+        const i = path.replace(/\/$/, '').lastIndexOf('/');
+        go(i <= 0 ? '/' : path.replace(/\/$/, '').slice(0, i));
       };
       const openDir = (name) => go(path.replace(/\/$/, '') + '/' + name);
 
@@ -200,7 +201,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         error ? h('div', { className: 'rfm-msg', role: 'alert' }, error) : null,
         h('div', { className: 'rfm-list' },
           loading ? h('div', { className: 'rfm-meta' }, '加载中…') : null,
-          path !== root ? h('div', { className: 'rfm-row', onClick: up },
+          path !== '/' && path !== '' ? h('div', { className: 'rfm-row', onClick: up },
             h('span', { className: 'rfm-ic' }, '📁'), h('span', { className: 'rfm-name' }, '..')) : null,
           items.map(it => h('div', { className: 'rfm-row', key: it.name,
             onClick: () => it.type === 'dir' ? openDir(it.name) : openFile(it.name),
@@ -706,14 +707,14 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         title: '远程文件管理', guideTitle: '远程文件管理', guideDesc: '管理服务器与 Git 仓库文件',
         nav: '远程文件管理', sectionTitle: '远程文件管理', sectionDesc: '配置 SSH 连接，供侧栏「远程文件」标签页使用。',
         sshTarget: 'SSH 目标', sshHint: '~/.ssh/config 别名或 user@host，需先配好免密登录',
-        webroot: '远程根目录', webrootHint: '允许访问的远程目录，默认 /home/wwwroot',
+        webroot: '默认目录', webrootHint: '打开插件时默认进入的目录（默认 /home/wwwroot）。可浏览服务器上任意有权限的路径，不限于此目录；留空则从登录用户的 home 目录开始。',
         save: '保存', saved: '已保存', saving: '保存中…', saveFail: '保存失败', loading: '加载中…',
       },
       en: {
         title: 'Remote files', guideTitle: 'Remote files', guideDesc: 'Browse and edit server files',
         nav: 'Remote files', sectionTitle: 'Remote file manager', sectionDesc: 'Configure the SSH connection used by the Remote files sidebar tab.',
         sshTarget: 'SSH target', sshHint: 'An ~/.ssh/config alias or user@host; passwordless login must be set up first',
-        webroot: 'Remote root', webrootHint: 'Remote directory to expose, defaults to /home/wwwroot',
+        webroot: 'Default directory', webrootHint: 'Directory to open by default (/home/wwwroot). You can browse any path the SSH user can access, not limited to this one; leave empty to start at the login home directory.',
         save: 'Save', saved: 'Saved', saving: 'Saving…', saveFail: 'Save failed', loading: 'Loading…',
       },
     };
@@ -991,7 +992,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       privateKey: '私钥路径（必填）', privateKeyHint: '必填。本机私钥文件绝对路径，可点「浏览」选择。私钥须与服务器上 authorized_keys 里的公钥配对。',
       browse: '浏览…',
       password: '密码（必填）', passwordHint: '必填。留空表示沿用已保存的密码。密码不会显示在界面上。',
-      webroot: '远程根目录', webrootHint: '可选。允许访问的远程目录，默认 /home/wwwroot。',
+      webroot: '默认目录', webrootHint: '可选。打开插件时默认进入的目录（默认 /home/wwwroot）。可浏览服务器上任意有权限的目录，不限于此；留空则从登录用户的 home 目录开始。',
       save: '保存', saved: '✓ 已保存', saving: '保存中…', saveFail: '保存失败',
       loading: '配置加载中…', noForm: '当前环境无法读取配置（缺少 configForms 服务）。',
       test: '测试连接', testing: '测试中…', testOk: '✓ 连接成功', testFail: '✗ 连接失败',

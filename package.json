@@ -2,7 +2,7 @@
   "name": "dsh-remote-file-manager",
   "displayName": "DSH Remote File Manager",
   "description": "在 DSH 侧栏通过 SSH 浏览和编辑服务器文件、浏览 Git 仓库，支持多服务器、独立本地缓存，token 与密码安全不回显。",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",

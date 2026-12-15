@@ -839,10 +839,13 @@ async function remote(cmd, conn) {
 function safePath(p, root) {
   // Path semantics are POSIX (the remote host is Linux); never use node:path.resolve
   // here — on Windows it turns "/home/wwwroot/x" into "C:\home\wwwroot\x".
+  // `root` is only the DEFAULT STARTING directory, not an access boundary: the user
+  // may browse any path the SSH account can read (e.g. /etc, /home, /var).
   const rootAbs = posix.resolve(String(root || '/'));
   if (typeof p !== 'string' || !p) return rootAbs;
-  const abs = p.startsWith('/') ? posix.resolve(p) : posix.resolve(rootAbs, p);
-  return abs === rootAbs || abs.startsWith(rootAbs + '/') ? abs : rootAbs;
+  // Absolute paths are used as-is; relative paths resolve against the starting dir.
+  // No containment check — remote permission checks are the only limit.
+  return p.startsWith('/') ? posix.resolve(p) : posix.resolve(rootAbs, p);
 }
 
 function q(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
@@ -1321,7 +1324,13 @@ export function apply(ctx, config) {
             if (conn.cleanup) conn.cleanup();
             json(res, { ok: true, label: conn.label, root });
           } else if (action === 'list') {
-            const dir = safePath(args.path, root);
+            // When no webroot is configured and no path was given, start at the
+            // login user's home dir (what `pwd` resolves to on a fresh SSH session).
+            let startRoot = root;
+            if (!startRoot && !args.path) {
+              try { startRoot = (await sshRun('pwd', conn)).out.trim() || '/'; } catch { startRoot = '/'; }
+            }
+            const dir = safePath(args.path, startRoot);
             const ns = serverCacheNs(serverCacheDir(saved), args.serverId);
             if (!args.refresh) {
               const cached = serverCacheRead(ns, dir);
@@ -1360,7 +1369,7 @@ export function apply(ctx, config) {
             json(res, { ok: true, path });
           } else if (action === 'delete') {
             const path = safePath(args.path, root);
-            if (path === root) throw new Error('cannot delete root');
+            if (path === '/' || path === root) throw new Error('cannot delete root');
             await remote(`rm -rf ${q(path)}`, conn);
             serverCacheInvalidate(serverCacheNs(serverCacheDir(saved), args.serverId));
             json(res, { ok: true, path });
