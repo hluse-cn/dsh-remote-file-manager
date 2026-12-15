@@ -70,6 +70,10 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
 .rfm-row2{display:flex;gap:12px}
 .rfm-row2 .rfm-field{flex:1;min-width:0}
 .rfm-actions{display:flex;gap:8px;align-items:center}
+.rfm-modal{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)}
+.rfm-modal-box{box-sizing:border-box;width:min(560px,90vw);max-height:80vh;display:flex;flex-direction:column;gap:10px;padding:16px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.3)}
+.rfm-modal-box h3{margin:0}
+.rfm-modal-box .rfm-list{max-height:50vh;min-height:120px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:6px}
 .rfm-settings-msg{margin-left:10px;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .rfm-settings-msg.ok{color:var(--dsw-alias-state-success-primary)}
 .rfm-settings-msg.err{color:var(--dsw-alias-state-error-primary)}
@@ -707,14 +711,14 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         title: '远程文件管理', guideTitle: '远程文件管理', guideDesc: '管理服务器与 Git 仓库文件',
         nav: '远程文件管理', sectionTitle: '远程文件管理', sectionDesc: '配置 SSH 连接，供侧栏「远程文件」标签页使用。',
         sshTarget: 'SSH 目标', sshHint: '~/.ssh/config 别名或 user@host，需先配好免密登录',
-        webroot: '默认目录', webrootHint: '打开插件时默认进入的目录（默认 /home/wwwroot）。可浏览服务器上任意有权限的路径，不限于此目录；留空则从登录用户的 home 目录开始。',
+        webroot: '默认目录', webrootHint: '打开插件时默认进入的目录。可浏览服务器上任意有权限的路径，不限于此目录；留空则从登录用户的 home 目录开始。',
         save: '保存', saved: '已保存', saving: '保存中…', saveFail: '保存失败', loading: '加载中…',
       },
       en: {
         title: 'Remote files', guideTitle: 'Remote files', guideDesc: 'Browse and edit server files',
         nav: 'Remote files', sectionTitle: 'Remote file manager', sectionDesc: 'Configure the SSH connection used by the Remote files sidebar tab.',
         sshTarget: 'SSH target', sshHint: 'An ~/.ssh/config alias or user@host; passwordless login must be set up first',
-        webroot: 'Default directory', webrootHint: 'Directory to open by default (/home/wwwroot). You can browse any path the SSH user can access, not limited to this one; leave empty to start at the login home directory.',
+        webroot: 'Default directory', webrootHint: 'Directory to open by default. You can browse any path the SSH user can access, not limited to this one; leave empty to start at the login home directory.',
         save: 'Save', saved: 'Saved', saving: 'Saving…', saveFail: 'Save failed', loading: 'Loading…',
       },
     };
@@ -990,9 +994,9 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       host: '主机地址（必填）', hostHint: '必填。服务器 IP 或域名。',
       port: '端口（必填）', user: '用户名（必填）',
       privateKey: '私钥路径（必填）', privateKeyHint: '必填。本机私钥文件绝对路径，可点「浏览」选择。私钥须与服务器上 authorized_keys 里的公钥配对。',
-      browse: '浏览…',
+      browse: '浏览…', browseRemote: '浏览服务器…',
       password: '密码（必填）', passwordHint: '必填。留空表示沿用已保存的密码。密码不会显示在界面上。',
-      webroot: '默认目录', webrootHint: '可选。打开插件时默认进入的目录（默认 /home/wwwroot）。可浏览服务器上任意有权限的目录，不限于此；留空则从登录用户的 home 目录开始。',
+      webroot: '默认目录', webrootHint: '可选。打开插件时默认进入的目录。可浏览服务器上任意有权限的目录，不限于此；留空则从登录用户的 home 目录开始。',
       save: '保存', saved: '✓ 已保存', saving: '保存中…', saveFail: '保存失败',
       loading: '配置加载中…', noForm: '当前环境无法读取配置（缺少 configForms 服务）。',
       test: '测试连接', testing: '测试中…', testOk: '✓ 连接成功', testFail: '✗ 连接失败',
@@ -1012,6 +1016,12 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       const [testOk, setTestOk] = useState(false);
       const [busy, setBusy] = useState(false);
       const [testing, setTesting] = useState(false);
+      // Remote directory picker state (for the default-directory field).
+      const [pickerOpen, setPickerOpen] = useState(false);
+      const [pickerPath, setPickerPath] = useState('/');
+      const [pickerDirs, setPickerDirs] = useState([]);
+      const [pickerMsg, setPickerMsg] = useState('');
+      const [pickerLoading, setPickerLoading] = useState(false);
 
       // Multi-server management state. List entries are plain metadata; passwords go via the Host.
       const [servers, setServers] = useState([]);
@@ -1155,6 +1165,28 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         } catch (e) { setMsg('选择文件失败: ' + (e && e.message || e)); }
       };
 
+      // Remote directory picker: browse directories on the server described by the form.
+      const browseRemote = async (p) => {
+        setPickerLoading(true); setPickerMsg('');
+        try {
+          const r = await fetch('/_remote_files?action=browseRemote', { method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: p, spec: collect() }) });
+          const d = await r.json();
+          if (!d.ok) throw new Error(d.error);
+          setPickerPath(d.path); setPickerDirs(d.dirs || []);
+        } catch (e) { setPickerMsg('浏览失败: ' + (e && e.message || e)); }
+        setPickerLoading(false);
+      };
+      const openPicker = () => {
+        setPickerOpen(true);
+        browseRemote(f.webroot && f.webroot !== '/home/wwwroot' ? f.webroot : '');
+      };
+      const pickerUp = () => {
+        const i = pickerPath.replace(/\/$/, '').lastIndexOf('/');
+        browseRemote(i <= 0 ? '/' : pickerPath.replace(/\/$/, '').slice(0, i));
+      };
+
       const collect = () => {
         const out = {
           mode: f.mode, sshTarget: f.sshTarget || 'hluse', host: f.host || '',
@@ -1244,14 +1276,14 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
             '# 并把公钥内容追加到服务器的 ~/.ssh/authorized_keys\n' +
             '# 配好后此处填 hluse，点「测试连接」验证。'),
         ) : null,
-        f.mode !== 'alias' ? field(L.host, 'host', '例如 120.27.238.122', L.hostHint) : null,
+        f.mode !== 'alias' ? field(L.host, 'host', '例如 192.0.2.1', L.hostHint) : null,
         f.mode !== 'alias' ? h('div', { className: 'rfm-row2' },
           field(L.port, 'port', '22', '', 'number'),
           field(L.user, 'user', 'root', ''),
         ) : null,
         f.mode === 'key' ? field(L.privateKey, 'privateKey', '例如 C:\\Users\\me\\.ssh\\id_ed25519', L.privateKeyHint, 'text', { label: L.browse, onClick: pickKey }) : null,
         f.mode === 'password' ? field(L.password, 'password', '请输入密码', L.passwordHint, 'password') : null,
-        field(L.webroot, 'webroot', '/home/wwwroot', L.webrootHint),
+        field(L.webroot, 'webroot', '/home/wwwroot', L.webrootHint, 'text', { label: L.browseRemote, onClick: openPicker }),
         h('div', { className: 'rfm-actions' },
           h('button', { className: 'rfm-btn pri', onClick: save, disabled: busy }, busy ? L.saving : L.save),
           h('button', { className: 'rfm-btn', onClick: addServer, disabled: busy }, editingServer ? '更新服务器' : '添加为服务器'),
@@ -1281,6 +1313,29 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         msg ? h('span', { className: 'rfm-settings-msg' }, msg) : null,
         testMsg ? h('span', { className: 'rfm-settings-msg ' + (testOk ? 'ok' : 'err') }, testMsg) : null,
         snap && snap.status === 'unavailable' ? h('span', { className: 'rfm-settings-msg' }, L.loading) : null,
+        pickerOpen ? h('div', { className: 'rfm-modal' },
+          h('div', { className: 'rfm-modal-box' },
+            h('h3', null, '选择服务器上的默认目录'),
+            h('div', { className: 'rfm-bar' },
+              h('button', { className: 'rfm-btn', onClick: pickerUp }, '↑ 上级'),
+              h('span', { className: 'rfm-name' }, pickerPath || '/'),
+            ),
+            pickerMsg ? h('div', { className: 'rfm-msg', role: 'alert' }, pickerMsg) : null,
+            h('div', { className: 'rfm-list' },
+              pickerLoading ? h('div', { className: 'rfm-meta' }, '加载中…') : null,
+              pickerDirs.map(d => h('div', { className: 'rfm-row', key: d,
+                onClick: () => browseRemote(pickerPath.replace(/\/$/, '') + '/' + d) },
+                h('span', { className: 'rfm-ic' }, '📁'),
+                h('span', { className: 'rfm-name' }, d),
+              )),
+              !pickerLoading && !pickerDirs.length && !pickerMsg ? h('div', { className: 'rfm-meta' }, '（此目录没有子目录）') : null,
+            ),
+            h('div', { className: 'rfm-actions' },
+              h('button', { className: 'rfm-btn pri', onClick: () => { set('webroot', pickerPath); setPickerOpen(false); } }, '选此目录'),
+              h('button', { className: 'rfm-btn', onClick: () => setPickerOpen(false) }, '取消'),
+            ),
+          ),
+        ) : null,
       );
     }
 

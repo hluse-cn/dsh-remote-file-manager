@@ -1290,7 +1290,7 @@ export function apply(ctx, config) {
           }
 
           let spec = saved;
-          if (action === 'test' && args && args.spec) {
+          if ((action === 'test' || action === 'browseRemote') && args && args.spec) {
             spec = { ...saved, ...args.spec };
             // Password box left blank means "reuse the saved secret" (secrets never cross the wire).
             if (args.spec.useSavedPassword && !spec.password) spec.password = saved.password;
@@ -1302,7 +1302,7 @@ export function apply(ctx, config) {
             }
             delete spec.useSavedPassword;
           }
-          const conn = (action === 'test' && args && args.spec && !args.serverId)
+          const conn = ((action === 'test' || action === 'browseRemote') && args && args.spec && !args.serverId)
             ? sshConnection(spec)
             : connectionFor(saved, args.serverId);
           const root = conn.webroot;
@@ -1323,6 +1323,27 @@ export function apply(ctx, config) {
             }
             if (conn.cleanup) conn.cleanup();
             json(res, { ok: true, label: conn.label, root });
+          } else if (action === 'browseRemote') {
+            // Directory picker for the default-directory field: list subdirs of a
+            // remote path using the connection values currently in the form.
+            let start = String(args.path || '').trim();
+            if (!start) { try { start = (await sshRun('pwd', conn)).out.trim() || '/'; } catch { start = '/'; } }
+            const dir = safePath(start, root);
+            const py = [
+              'import os,json,sys',
+              'd=sys.argv[1]',
+              'out=[]',
+              'for n in sorted(os.listdir(d)):',
+              ' p=os.path.join(d,n)',
+              ' if os.path.isdir(p): out.append(n)',
+              'print("\\n".join(json.dumps(x,ensure_ascii=False) for x in out))',
+            ].join('\n');
+            const out = await remote('python3 - ' + q(dir) + ' <<\'PY\'\n' + py + '\nPY', conn);
+            const dirs = out.trim().split('\n').filter(Boolean).map(line => {
+              try { return JSON.parse(line); } catch { return null; }
+            }).filter(Boolean);
+            if (conn.cleanup) conn.cleanup();
+            json(res, { ok: true, path: dir, dirs });
           } else if (action === 'list') {
             // When no webroot is configured and no path was given, start at the
             // login user's home dir (what `pwd` resolves to on a fresh SSH session).
