@@ -265,7 +265,11 @@ async function npmProbe(pkg, registry, token) {
       name: d.name || pkg,
       version: d['dist-tags'] && d['dist-tags'].latest || '',
       description: d.description || '',
-      author: (d.author && (d.author.name || d.author)) || (d.publisher && d.publisher.username) || '',
+      author: (d.author && (d.author.name || d.author))
+        || (d.publisher && (d.publisher.username || d.publisher.name))
+        || (d.maintainers && d.maintainers[0] && d.maintainers[0].name)
+        || (d._npmUser && d._npmUser.name)
+        || '',
     };
   } catch { return null; }
 }
@@ -1069,7 +1073,9 @@ export function apply(ctx, config) {
             const searched = (d.objects || []).map(o => ({
               name: o.package && o.package.name, version: o.package && o.package.version,
               description: o.package && o.package.description,
-              author: o.package && ((o.package.author && o.package.author.name) || o.package.publisher && o.package.publisher.username || ''),
+              author: o.package && ((o.package.author && o.package.author.name)
+                || (o.package.publisher && (o.package.publisher.username || o.package.publisher.name))
+                || (o.package.maintainers && o.package.maintainers[0] && o.package.maintainers[0].name) || ''),
             })).filter(x => x.name);
             const seen = new Set();
             const packages = [];
