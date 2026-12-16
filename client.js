@@ -541,12 +541,14 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       const addRepo = async (r) => {
         if (!form) return;
         const acc = accounts.find(a => a.id === listed.accountId);
+        if (!acc) { setMsg('添加失败：找不到该仓库所属的账户，请先刷新账户列表'); return; }
+        if (!r.cloneUrl) { setMsg('添加失败：该仓库没有可用的克隆地址（cloneUrl 为空）'); return; }
         const id = (r.fullName || r.name || 'repo').replace(/[^\w.-]/g, '_');
         if (repos.some(x => x.id === id)) { setMsg('已在列表中'); return; }
         const next = [...repos, { id, name: r.name, url: r.cloneUrl, branch: r.branch || '', accountId: acc.id }];
         try {
           const ok = await form.mutate([{ op: 'set', path: ['repos'], value: JSON.stringify(next) }]);
-          setMsg(ok ? '✓ 已添加仓库：' + r.name : '保存失败');
+          setMsg(ok ? '✓ 已添加仓库：' + r.name : '保存失败（Host 拒绝了写入，请查看配置是否被锁定）');
           if (ok) { setRepos(next); await load(); }
         } catch (e) { setMsg('保存失败: ' + e.message); }
       };

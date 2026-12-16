@@ -360,7 +360,8 @@ export async function gitVerifyToken(type, token, apiBase, username) {
     userUrl = 'https://gitee.com/api/v5/user';
     if (token) { url += '&access_token=' + encodeURIComponent(token); userUrl += '?access_token=' + encodeURIComponent(token); }
     userParser = j => ({ login: j.login, name: j.name });
-    parser = j => j.map(r => ({ id: String(r.id), name: r.name, fullName: r.full_name, cloneUrl: r.clone_url, branch: r.default_branch, private: r.private }));
+    // Gitee's repo list has no clone_url: use html_url (https clone URL) as the fallback.
+    parser = j => j.map(r => ({ id: String(r.id), name: r.name, fullName: r.full_name, cloneUrl: r.clone_url || r.html_url, branch: r.default_branch, private: r.private }));
   } else if (type === 'gitlab') {
     const base = (apiBase || 'https://gitlab.com').replace(/\/$/, '');
     url = base + '/api/v4/projects?membership=true&per_page=100';
@@ -489,7 +490,8 @@ async function gitApiListRepos(spec, accountId) {
   } else if (type === 'gitee') {
     url = 'https://gitee.com/api/v5/user/repos?per_page=100&sort=pushed';
     if (token) url += '&access_token=' + encodeURIComponent(token);
-    parser = j => j.map(r => ({ id: String(r.id), name: r.name, fullName: r.full_name, cloneUrl: r.clone_url, branch: r.default_branch, private: r.private }));
+    // Gitee's repo list has no clone_url: use html_url (https clone URL) as the fallback.
+    parser = j => j.map(r => ({ id: String(r.id), name: r.name, fullName: r.full_name, cloneUrl: r.clone_url || r.html_url, branch: r.default_branch, private: r.private }));
   } else if (type === 'gitlab') {
     const base = apiBase || 'https://gitlab.com';
     url = base.replace(/\/$/, '') + '/api/v4/projects?membership=true&per_page=100';
