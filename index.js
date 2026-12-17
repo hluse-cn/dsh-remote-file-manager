@@ -598,21 +598,32 @@ function gitBinary(spec) {
 }
 
 /** Which auth header style a URL/token needs. */
-function authExtraHeader(url, token) {
+function authExtraHeader(url, token, username) {
   if (!token) return null;
   const u = url.toLowerCase();
-  // Gitee: token <token>; CNB: Basic(cnb:token); GitHub: Bearer.
-  if (u.includes('gitee.com')) return 'Authorization: token ' + token;
+  // Gitee HTTPS clone needs HTTP Basic with username:token (the `token <t>` header
+  // works for the REST API but NOT for git-over-HTTP, which then asks for a Username).
+  if (u.includes('gitee.com')) {
+    const user = String(username || '').trim() || 'gitee';
+    return 'Authorization: Basic ' + Buffer.from(user + ':' + token).toString('base64');
+  }
+  // CNB: Basic(cnb:token); GitHub / others: Bearer.
   if (u.includes('cnb.cool')) return 'Authorization: Basic ' + Buffer.from('cnb:' + token).toString('base64');
   return 'Authorization: Bearer ' + token;
 }
 
+/** Resolve a repo's account username from its accountId (needed by Gitee basic auth). */
+function repoUsername(spec, repo) {
+  const acc = gitAccountById(spec, repo && repo.accountId);
+  return acc ? String(acc.username || '').trim() : '';
+}
+
 /** Run git with an optional secret extraheader (token never appears in the repo URL or on disk). */
-function gitRun(args, url, token, cwd, spec) {
+function gitRun(args, url, token, cwd, spec, username) {
   // Without a token, allow the machine's own git credentials (credential manager / .git-credentials).
   // With a token, disable helpers so the secret header is the only auth used.
   const full = token ? ['-c', 'credential.helper=', ...args] : [...args];
-  const header = authExtraHeader(url, token);
+  const header = authExtraHeader(url, token, username);
   if (header) full.splice(0, 0, '-c', 'http.extraHeader=' + header);
   let out = '', err = '';
   try {
@@ -625,7 +636,15 @@ function gitRun(args, url, token, cwd, spec) {
   } catch (e) {
     err = (e.stderr ? String(e.stderr) : String(e.message)) || '';
     out = e.stdout ? String(e.stdout) : '';
-    if (err) throw new Error(err.trim().slice(0, 500));
+    if (err) {
+      const low = err.toLowerCase();
+      let hint = '';
+      if (/credentials have expired|访问凭证已经过期|authentication failed|401|403/.test(low))
+        hint = '\n\n提示：访问令牌可能已过期或权限不足，请在插件设置里重新验证该账户并更新 token。';
+      else if (/could not read username|terminal prompts disabled/.test(low))
+        hint = '\n\n提示：仓库需要认证但 token 未生效。请确认该账户的 token 已保存，并在设置里重新验证。';
+      throw new Error(err.trim().slice(0, 500) + hint);
+    }
   }
   return out;
 }
@@ -746,6 +765,7 @@ async function npmEnsure(opts, spec) {
 
 /** Clone or update a repo into the local cache; return its working dir. */
 function gitEnsure(repo, token, spec, force) {
+  const username = repoUsername(spec, repo);
   const dir = join(gitCacheDir(spec), repo.id.replace(/[^\w.-]/g, '_'));
   const gitDir = join(dir, '.git');
   // Self-heal an incomplete/corrupt checkout (e.g. an interrupted clone left
@@ -759,15 +779,15 @@ function gitEnsure(repo, token, spec, force) {
     const args = ['clone', '--depth', '1'];
     if (repo.branch) args.push('--branch', repo.branch);
     args.push(url, '.');
-    gitRun(args, url, token, dir, spec);
+    gitRun(args, url, token, dir, spec, username);
   } else if (force) {
     const url = repo.url;
     // Find the branch currently checked out and refresh it from the remote.
     let branch = repo.branch || '';
     try { branch = gitRun(['rev-parse', '--abbrev-ref', 'HEAD'], url, '', dir, spec).trim(); } catch {}
     if (branch && branch !== 'HEAD') {
-      gitRun(['fetch', '--depth', '1', 'origin', branch], url, token, dir, spec);
-      gitRun(['reset', '--hard', 'FETCH_HEAD'], url, token, dir, spec);
+      gitRun(['fetch', '--depth', '1', 'origin', branch], url, token, dir, spec, username);
+      gitRun(['reset', '--hard', 'FETCH_HEAD'], url, token, dir, spec, username);
     }
   }
   return dir;
@@ -776,7 +796,7 @@ function gitEnsure(repo, token, spec, force) {
 /** List remote branches of a repo (uses ls-remote; does not require a full checkout). */
 function gitBranches(repo, token, spec) {
   const url = repo.url;
-  const out = gitRun(['ls-remote', '--heads', url], url, token, undefined, spec);
+  const out = gitRun(['ls-remote', '--heads', url], url, token, undefined, spec, repoUsername(spec, repo));
   const branches = [];
   for (const line of out.split('\n')) {
     const m = line.match(/^\s*([0-9a-f]+)\s+refs\/heads\/(.+)$/);
@@ -789,10 +809,11 @@ function gitBranches(repo, token, spec) {
 function gitCheckout(dir, repo, token, spec, branch) {
   if (!branch) throw new Error('未指定分支');
   const url = repo.url;
+  const username = repoUsername(spec, repo);
   // Fetch the specific branch; in a shallow clone only the default branch exists locally,
   // so create/reset the local branch from FETCH_HEAD rather than checking out a local ref.
-  gitRun(['fetch', '--depth', '1', 'origin', branch], url, token, dir, spec);
-  gitRun(['checkout', '-B', branch, 'FETCH_HEAD'], url, token, dir, spec);
+  gitRun(['fetch', '--depth', '1', 'origin', branch], url, token, dir, spec, username);
+  gitRun(['checkout', '-B', branch, 'FETCH_HEAD'], url, token, dir, spec, username);
   return branch;
 }
 
