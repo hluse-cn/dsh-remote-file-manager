@@ -2,7 +2,8 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { writeFileSync, unlinkSync, mkdirSync, existsSync, readdirSync, statSync, readFileSync, rmSync, chmodSync, renameSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { join, resolve, sep, posix } from 'node:path';
+import { join, resolve, sep, posix, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 
 // Tool definitions are plain objects; defineTool() is only a type helper in DSH.
@@ -886,7 +887,54 @@ function json(res, obj, status = 200) {
   res.end(JSON.stringify(obj));
 }
 
+/* ---------------- interactive SSH terminal sessions (PTY) ---------------- */
+
+const TERM_BUFFER_MAX = 512 * 1024;
+
+/** Append raw terminal output to a bounded ring buffer. */
+function termAppend(session, chunk) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+  if (!buf.length) return;
+  session.buffer.push(buf);
+  session.bufferedBytes += buf.length;
+  session.totalBytes += buf.length;
+  while (session.bufferedBytes > TERM_BUFFER_MAX && session.buffer.length > 0) {
+    const first = session.buffer[0];
+    const excess = session.bufferedBytes - TERM_BUFFER_MAX;
+    if (excess >= first.length) {
+      session.buffer.shift();
+      session.bufferedBytes -= first.length;
+      session.baseOffset += first.length;
+    } else {
+      session.buffer[0] = first.subarray(excess);
+      session.bufferedBytes -= excess;
+      session.baseOffset += excess;
+    }
+  }
+}
+
+/** Read buffered terminal output after a byte offset; returned data is base64. */
+function termRead(session, offset) {
+  const from = Math.max(Number(offset) || 0, session.baseOffset);
+  if (from >= session.totalBytes) return { data: '', offset: session.totalBytes };
+  let skip = from - session.baseOffset;
+  const parts = [];
+  for (const chunk of session.buffer) {
+    if (skip >= chunk.length) { skip -= chunk.length; continue; }
+    parts.push(skip > 0 ? chunk.subarray(skip) : chunk);
+    skip = 0;
+  }
+  return { data: Buffer.concat(parts).toString('base64'), offset: session.totalBytes };
+}
+
+function termCleanup(session) {
+  try { if (session.conn && session.conn.cleanup) session.conn.cleanup(); } catch {}
+}
+
 export function apply(ctx, config) {
+  const termSessions = new Map();
+  let termSeq = 0;
+
   ctx.inject(['settings'], (child) => child.effect(
     () => child.settings.configure({ auto: true }, ctx.fiber),
     'remote-file-manager.settings',
@@ -1031,9 +1079,24 @@ export function apply(ctx, config) {
       path: '/_remote_files',
       handler: async (req, res) => {
         try {
-          if (req.method !== 'POST') { json(res, { ok: false, error: 'method' }, 405); return; }
           const url = new URL(req.url, 'http://localhost');
           const action = url.searchParams.get('action') || '';
+          // Static assets for the browser terminal (xterm.js UMD build + fit addon + css).
+          if (req.method === 'GET' && action === 'asset') {
+            const name = String(url.searchParams.get('name') || '');
+            const types = {
+              'xterm.js': 'application/javascript; charset=utf-8',
+              'xterm.css': 'text/css; charset=utf-8',
+              'addon-fit.js': 'application/javascript; charset=utf-8',
+            };
+            const type = types[name];
+            const file = type ? join(dirname(fileURLToPath(import.meta.url)), 'assets', name) : '';
+            if (!type || !existsSync(file)) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('not found'); return; }
+            res.writeHead(200, { 'content-type': type, 'cache-control': 'public, max-age=86400' });
+            res.end(readFileSync(file));
+            return;
+          }
+          if (req.method !== 'POST') { json(res, { ok: false, error: 'method' }, 405); return; }
           const chunks = [];
           for await (const c of req) chunks.push(c);
           const body = Buffer.concat(chunks).toString('utf8');
@@ -1430,6 +1493,80 @@ export function apply(ctx, config) {
             await remote(`mkdir -p ${q(path)}`, conn);
             serverCacheInvalidate(serverCacheNs(serverCacheDir(saved), args.serverId));
             json(res, { ok: true, path });
+          } else if (action === 'termOpen') {
+            // Real interactive terminal: spawn ssh -tt inside a local PTY (via DSH's
+            // subprocess service when available) and keep the session alive until closed.
+            const cols = Math.max(20, Math.min(400, Number(args.cols) || 80));
+            const rows = Math.max(5, Math.min(200, Number(args.rows) || 24));
+            const id = 'term_' + Date.now().toString(36) + '_' + (++termSeq);
+            const sub = ctx.get && ctx.get('subprocess');
+            let sshExe = 'ssh';
+            try { if (sub && typeof sub.resolveExecutable === 'function') sshExe = await sub.resolveExecutable('ssh'); } catch {}
+            const argv = ['-tt', ...conn.args];
+            const env = { ...conn.env, TERM: 'xterm-256color' };
+            const cwd = homedir();
+            const session = {
+              id, conn, cols, rows, buffer: [], bufferedBytes: 0, baseOffset: 0, totalBytes: 0,
+              closed: false, exitCode: null, error: '', handle: null, proc: null, cleaned: false,
+            };
+            const finish = (code) => {
+              session.closed = true;
+              if (typeof code === 'number') session.exitCode = code;
+              if (!session.cleaned) { session.cleaned = true; termCleanup(session); }
+            };
+            if (sub && typeof sub.spawnTerminal === 'function') {
+              const handle = await sub.spawnTerminal({
+                argv: [sshExe, ...argv], cwd, env, rows, cols, terminalType: 'xterm-256color', graceMs: 3000,
+              });
+              session.handle = handle;
+              handle.output.on('data', chunk => termAppend(session, chunk));
+              handle.output.on('error', () => {});
+              handle.done.then(
+                outcome => finish(outcome && typeof outcome.exitCode === 'number' ? outcome.exitCode : (outcome && outcome.code != null ? outcome.code : null)),
+                err => { session.error = String(err && err.message || err); finish(null); },
+              );
+            } else {
+              const p = spawn(sshExe, argv, { cwd, env, windowsHide: true });
+              session.proc = p;
+              p.stdout.on('data', chunk => termAppend(session, chunk));
+              p.stderr.on('data', chunk => termAppend(session, chunk));
+              p.on('close', code => finish(code));
+              p.on('error', err => { session.error = String(err && err.message || err); finish(null); });
+            }
+            termSessions.set(id, session);
+            json(res, { ok: true, id });
+          } else if (action === 'termInput') {
+            const session = termSessions.get(String(args.id || ''));
+            if (!session) throw new Error('终端会话不存在或已关闭');
+            if (session.closed) throw new Error('终端已断开');
+            const data = String(args.data || '');
+            if (data) {
+              if (session.handle) await session.handle.write(data);
+              else if (session.proc && session.proc.stdin) session.proc.stdin.write(data);
+            }
+            json(res, { ok: true });
+          } else if (action === 'termResize') {
+            const session = termSessions.get(String(args.id || ''));
+            if (!session) { json(res, { ok: true }); return; }
+            const cols = Math.max(20, Math.min(400, Number(args.cols) || session.cols));
+            const rows = Math.max(5, Math.min(200, Number(args.rows) || session.rows));
+            session.cols = cols; session.rows = rows;
+            try { if (session.handle) await session.handle.resize(cols, rows); } catch {}
+            json(res, { ok: true });
+          } else if (action === 'termPoll') {
+            const session = termSessions.get(String(args.id || ''));
+            if (!session) { json(res, { ok: true, data: '', offset: 0, closed: true, exitCode: null, error: '终端会话不存在或已关闭' }); return; }
+            const out = termRead(session, args.offset);
+            json(res, { ok: true, data: out.data, offset: out.offset, closed: session.closed, exitCode: session.exitCode, error: session.error || '' });
+          } else if (action === 'termClose') {
+            const id = String(args.id || '');
+            const session = termSessions.get(id);
+            if (session) {
+              termSessions.delete(id);
+              try { if (session.handle) await session.handle.terminate(); else if (session.proc) session.proc.kill(); } catch {}
+              if (!session.cleaned) { session.cleaned = true; termCleanup(session); }
+            }
+            json(res, { ok: true });
           } else if (action === 'termExec') {
             // Remote terminal: run one command on the selected server, keep the working
             // directory between commands (the script prints a marker with its final PWD).
@@ -1466,6 +1603,13 @@ export function apply(ctx, config) {
       },
     };
     const dispose = web.webServer.register(route);
-    return () => { if (typeof dispose === 'function') dispose(); };
+    return () => {
+      if (typeof dispose === 'function') dispose();
+      for (const s of termSessions.values()) {
+        try { if (s.handle) s.handle.terminate(); else if (s.proc) s.proc.kill(); } catch {}
+        if (!s.cleaned) { s.cleaned = true; termCleanup(s); }
+      }
+      termSessions.clear();
+    };
   }));
 }

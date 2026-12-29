@@ -5,7 +5,7 @@ A [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) plugin that brings lo
 ## Features
 
 - **Server files**: browse, read, and edit files on a remote server over SSH, including mkdir, delete, and save.
-- **Remote terminal**: a "Terminal" button next to the server list opens a remote terminal where you type commands and see their output (each command runs over SSH, `cd` keeps the working directory, ↑/↓ history, clear screen, 120s timeout per command).
+- **Remote terminal**: a "Terminal" button next to the server list opens an interactive SSH PTY terminal rendered with xterm.js — the same experience as logging in over ssh: live output, cursor interaction, full-screen programs such as `vim` / `top`, and responsive sizing; closing the terminal disconnects the session.
 - **Multiple servers**: configure several servers and switch between them from a dropdown; each has its own root and cache.
 - **Git repositories (read-only)**: add accounts (GitHub / Gitee / CNB / Gitea / GitLab), auto-list and pick repositories, switch branches, pull the latest, and browse files online.
 - **npm packages (read-only)**: a dedicated "npm packages" tab to search the registry, pick a package, download a version, and browse its files read-only; supports version switching, configurable registry/token (private packages), and an independent cache.

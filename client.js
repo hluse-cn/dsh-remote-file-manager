@@ -26,6 +26,151 @@ window.__ModuleLoader__.load({
       return (n / 1048576).toFixed(1) + ' MB';
     }
 
+    // ---------------- interactive remote terminal (xterm.js over PTY-backed SSH) ----------------
+    let xtermPromise = null;
+    function loadXterm() {
+      if (window.Terminal && window.FitAddon && window.FitAddon.FitAddon) return Promise.resolve();
+      if (xtermPromise) return xtermPromise;
+      xtermPromise = new Promise((resolve, reject) => {
+        const base = '/_remote_files?action=asset&name=';
+        if (!document.querySelector('link[data-rfm-xterm]')) {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet'; link.href = base + 'xterm.css';
+          link.dataset.rfmXterm = '1';
+          document.head.appendChild(link);
+        }
+        const loadScript = (name) => new Promise((res, rej) => {
+          const s = document.createElement('script');
+          s.src = base + name;
+          s.async = false;
+          s.onload = () => res();
+          s.onerror = () => rej(new Error('加载终端组件失败：' + name));
+          document.head.appendChild(s);
+        });
+        loadScript('xterm.js')
+          .then(() => loadScript('addon-fit.js'))
+          .then(() => {
+            if (!window.Terminal) throw new Error('终端组件未初始化');
+            resolve();
+          })
+          .catch(reject);
+      });
+      xtermPromise.catch(() => { xtermPromise = null; });
+      return xtermPromise;
+    }
+
+    function RemoteTerminal({ serverId }) {
+      const hostRef = React.useRef(null);
+      const sessionRef = React.useRef('');
+      const [error, setError] = useState('');
+      const [status, setStatus] = useState('连接中…');
+
+      useEffect(() => {
+        let disposed = false;
+        let pollTimer = null;
+        let ro = null;
+        let term = null;
+        let offset = 0;
+        let onResizeWin = null;
+
+        const start = async () => {
+          try {
+            await loadXterm();
+            if (disposed) return;
+            const el = hostRef.current;
+            if (!el) return;
+            term = new window.Terminal({
+              cursorBlink: true,
+              fontSize: 12,
+              fontFamily: 'ui-monospace, Consolas, Monaco, monospace',
+              theme: {
+                background: '#1e1e1e', foreground: '#d4d4d4', cursor: '#d4d4d4',
+                selectionBackground: '#264f78',
+              },
+              scrollback: 2000,
+            });
+            const fit = new window.FitAddon.FitAddon();
+            term.loadAddon(fit);
+            term.open(el);
+            try { fit.fit(); } catch {}
+            const r = await api('termOpen', { serverId: serverId || undefined, cols: term.cols || 80, rows: term.rows || 24 });
+            if (disposed) { api('termClose', { id: r.id }).catch(() => {}); return; }
+            sessionRef.current = r.id;
+            setStatus('');
+
+            term.onData((data) => {
+              if (!sessionRef.current) return;
+              api('termInput', { id: sessionRef.current, data }).catch(() => {});
+            });
+            term.onResize(({ cols, rows }) => {
+              if (!sessionRef.current) return;
+              api('termResize', { id: sessionRef.current, cols, rows }).catch(() => {});
+            });
+
+            const doFit = () => { try { fit.fit(); } catch {} };
+            if (typeof ResizeObserver !== 'undefined') {
+              ro = new ResizeObserver(doFit);
+              ro.observe(el);
+            }
+            onResizeWin = () => doFit();
+            window.addEventListener('resize', onResizeWin);
+
+            const poll = async () => {
+              if (disposed) return;
+              const id = sessionRef.current;
+              if (!id) return;
+              try {
+                const p = await api('termPoll', { id, offset });
+                if (disposed) return;
+                offset = p.offset || offset;
+                if (p.data) {
+                  const raw = atob(p.data);
+                  const bin = new Uint8Array(raw.length);
+                  for (let i = 0; i < raw.length; i++) bin[i] = raw.charCodeAt(i);
+                  term.write(bin);
+                }
+                if (p.closed) {
+                  const code = (p.exitCode === null || p.exitCode === undefined) ? '' : ('，退出码 ' + p.exitCode);
+                  term.write('\r\n\x1b[90m[连接已断开' + code + ']\x1b[0m\r\n');
+                  setStatus('已断开');
+                  return;
+                }
+                if (p.error) {
+                  term.write('\r\n\x1b[31m' + p.error + '\x1b[0m\r\n');
+                  setStatus('已断开');
+                  return;
+                }
+              } catch (e) {
+                if (!disposed) { setError(String(e && e.message || e)); setStatus('连接失败'); }
+                return;
+              }
+              pollTimer = setTimeout(poll, 80);
+            };
+            poll();
+          } catch (e) {
+            if (!disposed) { setError(String(e && e.message || e)); setStatus('连接失败'); }
+          }
+        };
+        start();
+
+        return () => {
+          disposed = true;
+          if (pollTimer) clearTimeout(pollTimer);
+          if (ro) { try { ro.disconnect(); } catch {} }
+          if (onResizeWin) window.removeEventListener('resize', onResizeWin);
+          const id = sessionRef.current;
+          if (id) api('termClose', { id }).catch(() => {});
+          if (term) { try { term.dispose(); } catch {} }
+        };
+      }, [serverId]);
+
+      return h('div', { className: 'rfm-term' },
+        error ? h('div', { className: 'rfm-msg', role: 'alert' }, error) : null,
+        h('div', { className: 'rfm-term-host', ref: hostRef }),
+        status ? h('div', { className: 'rfm-term-status' }, status) : null,
+      );
+    }
+
     const css = `
 .rfm-app{display:flex;flex-direction:column;height:100%;min-height:0}
 .rfm-app-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
@@ -56,16 +201,9 @@ window.__ModuleLoader__.load({
 .rfm-editor textarea{flex:1;width:100%;resize:none;border:0;outline:0;padding:12px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:13px/1.6 ui-monospace,Consolas,Monaco,monospace}
 .rfm-msg{padding:6px 10px;color:var(--dsw-alias-state-error-primary);font-size:12px;min-height:0}
 .rfm-term{display:flex;flex-direction:column;flex:1;min-height:0;gap:6px;padding:8px}
-.rfm-term-out{flex:1;min-height:0;overflow:auto;padding:8px 10px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;font:12px/1.5 ui-monospace,Consolas,Monaco,monospace}
-.rfm-term-line{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;color:var(--dsw-alias-label-primary)}
-.rfm-term-line.cmd{color:var(--dsw-alias-label-secondary);font-weight:600}
-.rfm-term-line.err{color:var(--dsw-alias-state-error-primary)}
-.rfm-term-line.sys{color:var(--dsw-alias-label-tertiary);font-style:italic}
-.rfm-term-inrow{display:flex;gap:6px;align-items:center;padding:5px 9px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:6px}
-.rfm-term-inrow:focus-within{border-color:var(--dsw-alias-button-primary-fill)}
-.rfm-term-prompt{max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px ui-monospace,Consolas,Monaco,monospace;color:var(--dsw-alias-label-secondary)}
-.rfm-term-dollar{font:12px ui-monospace,Consolas,Monaco,monospace;color:var(--dsw-alias-label-secondary)}
-.rfm-term-input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--dsw-alias-label-primary);font:12px ui-monospace,Consolas,Monaco,monospace}
+.rfm-term-host{flex:1;min-height:0;width:100%;overflow:hidden;box-sizing:border-box;padding:4px;background:#1e1e1e;border:1px solid var(--dsw-alias-border-l1);border-radius:6px}
+.rfm-term-host .xterm{height:100%}
+.rfm-term-status{padding:0 2px;font-size:11px;color:var(--dsw-alias-label-tertiary)}
 .rfm-settings{max-width:620px;padding:8px 4px;font-size:13px;color:var(--dsw-alias-label-primary)}
 .rfm-settings h2{margin:0 0 6px;font-size:17px}
 .rfm-settings-desc{margin:0 0 18px;color:var(--dsw-alias-label-secondary)}
@@ -118,13 +256,6 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
       const [fromCache, setFromCache] = useState(false);
       // Remote terminal state
       const [termOpen, setTermOpen] = useState(false);
-      const [termCwd, setTermCwd] = useState(DEFAULT_ROOT);
-      const [termLines, setTermLines] = useState([]);
-      const [termInput, setTermInput] = useState('');
-      const [termBusy, setTermBusy] = useState(false);
-      const termHistRef = React.useRef([]);
-      const termHistIdxRef = React.useRef(-1);
-      const termOutRef = React.useRef(null);
 
       const serverRoot = (s) => (s && s.webroot) || DEFAULT_ROOT;
       const serverLabel = (s) => s.mode === 'alias'
@@ -172,7 +303,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         setRoot(r0); setPath(r0);
         setTarget(s.name + ' · ' + serverLabel(s));
         // Switching servers invalidates any terminal session state.
-        setTermOpen(false); setTermCwd(r0); setTermLines([]); setTermInput('');
+        setTermOpen(false);
         load(r0, id);
       };
 
@@ -209,87 +340,13 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         catch (e) { setError(e.message); }
       };
 
-      // ---- remote terminal (commands run over SSH; cwd is preserved between commands) ----
-      const openTerm = () => {
-        const start = root || DEFAULT_ROOT;
-        setTermOpen(true);
-        setTermCwd(start);
-        setTermInput('');
-        termHistRef.current = [];
-        termHistIdxRef.current = -1;
-        setTermLines([{ kind: 'sys', text: '已连接 ' + (target || '服务器') + '，当前目录 ' + start + '。输入命令后回车执行；支持 cd 切换目录，↑/↓ 查看历史。' }]);
-      };
-      const closeTerm = () => setTermOpen(false);
-      const runTerm = async (raw) => {
-        const cmd = String(raw || '').trim();
-        if (!cmd || termBusy) return;
-        if (cmd === 'clear' || cmd === 'cls') { setTermLines([]); setTermInput(''); return; }
-        const prompt = (termCwd || root || '~') + ' $';
-        setTermLines(prev => [...prev, { kind: 'cmd', text: prompt + ' ' + cmd }]);
-        setTermInput('');
-        termHistRef.current = [cmd, ...termHistRef.current.filter(c => c !== cmd)].slice(0, 100);
-        termHistIdxRef.current = -1;
-        setTermBusy(true);
-        try {
-          const r = await api('termExec', { command: cmd, serverId: sid(), cwd: termCwd || root });
-          if (r.cwd) setTermCwd(r.cwd);
-          const text = String(r.output || '').replace(/\s+$/, '');
-          setTermLines(prev => {
-            const next = [...prev];
-            if (text) next.push({ kind: 'out', text });
-            if (r.exitCode !== 0) next.push({ kind: 'err', text: '[exit ' + r.exitCode + ']' });
-            return next;
-          });
-        } catch (e) {
-          setTermLines(prev => [...prev, { kind: 'err', text: '错误: ' + (e && e.message || e) }]);
-        }
-        setTermBusy(false);
-      };
-      const onTermKey = (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); runTerm(termInput); return; }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          const h = termHistRef.current;
-          if (!h.length) return;
-          const i = Math.min(termHistIdxRef.current + 1, h.length - 1);
-          termHistIdxRef.current = i;
-          setTermInput(h[i]);
-        } else if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          const h = termHistRef.current;
-          const i = termHistIdxRef.current - 1;
-          termHistIdxRef.current = i;
-          setTermInput(i >= 0 ? h[i] : '');
-        }
-      };
-      useEffect(() => {
-        const el = termOutRef.current;
-        if (el) el.scrollTop = el.scrollHeight;
-      }, [termLines, termBusy]);
-
       return h('div', { className: 'rfm-root' },
         h('div', { className: 'rfm-bar' },
           servers.length ? h('select', { className: 'rfm-select', value: activeServer, onChange: e => switchServer(e.target.value), title: '切换服务器' },
             servers.map(s => h('option', { key: s.id, value: s.id }, s.name + '（' + serverLabel(s) + '）'))) : null,
-          h('button', { className: 'rfm-btn' + (termOpen ? ' pri' : ''), onClick: () => (termOpen ? closeTerm() : openTerm()), title: termOpen ? '返回文件列表' : '打开远程终端' }, termOpen ? '返回文件' : '终端'),
+          h('button', { className: 'rfm-btn' + (termOpen ? ' pri' : ''), onClick: () => setTermOpen(v => !v), title: termOpen ? '返回文件列表' : '打开远程终端' }, termOpen ? '返回文件' : '终端'),
         ),
-        termOpen ? h('div', { className: 'rfm-term' },
-          h('div', { className: 'rfm-term-out', ref: termOutRef },
-            termLines.map((l, i) => h('pre', { key: i, className: 'rfm-term-line ' + l.kind }, l.text)),
-            termBusy ? h('div', { className: 'rfm-term-line sys' }, '执行中…') : null,
-          ),
-          h('div', { className: 'rfm-term-inrow' },
-            h('span', { className: 'rfm-term-prompt', title: termCwd || root }, termCwd || root || '/'),
-            h('span', { className: 'rfm-term-dollar' }, '$'),
-            h('input', { className: 'rfm-term-input', value: termInput, autoFocus: true, spellCheck: false,
-              placeholder: termBusy ? '执行中…' : '输入命令，回车执行',
-              onChange: e => setTermInput(e.target.value), onKeyDown: onTermKey }),
-          ),
-          h('div', { className: 'rfm-bar', style: { borderBottom: 0, padding: '0' } },
-            h('button', { className: 'rfm-btn', onClick: () => setTermLines([]), disabled: termBusy }, '清屏'),
-            h('span', { className: 'rfm-meta' }, termBusy ? '执行中…' : '每条命令通过 SSH 执行，cd 会保持当前目录'),
-          ),
-        ) : h(React.Fragment, null,
+        termOpen ? h(RemoteTerminal, { serverId: activeServer || undefined }) : h(React.Fragment, null,
           h('div', { className: 'rfm-conn' }, '服务器：' + (target || '—') + '  ·  ' + root),
           h('div', { className: 'rfm-bar' },
             h('input', { className: 'rfm-path', value: path, onChange: e => setPath(e.target.value),
@@ -1046,7 +1103,7 @@ select.rfm-select:focus{outline:none;border-color:var(--dsw-alias-button-primary
         onClick: () => onChange(key),
       }, label);
       return h('div', { className: 'rfm-subtabs' },
-        tab('server', '🖥️ 服务器文件'),
+        tab('server', '🖥️ 服务器'),
         tab('git', '📦 Git 仓库'),
         tab('npm', '📦 npm 包'),
       );
