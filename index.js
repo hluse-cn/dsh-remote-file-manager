@@ -838,17 +838,25 @@ function gitList(dir, rel) {
 }
 
 /** Pass the script to remote bash over stdin to avoid multi-layer shell escaping. */
-function sshRun(script, conn) {
+function sshRun(script, conn, timeoutMs) {
   return new Promise((resolve) => {
     const p = spawn('ssh', [...conn.args, 'bash', '-s'], { env: conn.env });
-    let out = '', err = '';
+    let out = '', err = '', timedOut = false, timer = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { p.kill(); } catch {}
+      }, timeoutMs);
+    }
     p.stdout.on('data', d => out += d);
     p.stderr.on('data', d => err += d);
     p.on('close', code => {
+      if (timer) clearTimeout(timer);
       if (conn.cleanup) conn.cleanup();
-      resolve({ out, err, code });
+      if (timedOut) err += (err ? '\n' : '') + '[命令超时（' + Math.round(timeoutMs / 1000) + ' 秒），已终止]';
+      resolve({ out, err, code: timedOut ? -1 : code });
     });
-    p.on('error', e => { if (conn.cleanup) conn.cleanup(); resolve({ out: '', err: String(e), code: -1 }); });
+    p.on('error', e => { if (timer) clearTimeout(timer); if (conn.cleanup) conn.cleanup(); resolve({ out: '', err: String(e), code: -1 }); });
     p.stdin.end(script);
   });
 }
@@ -1422,6 +1430,33 @@ export function apply(ctx, config) {
             await remote(`mkdir -p ${q(path)}`, conn);
             serverCacheInvalidate(serverCacheNs(serverCacheDir(saved), args.serverId));
             json(res, { ok: true, path });
+          } else if (action === 'termExec') {
+            // Remote terminal: run one command on the selected server, keep the working
+            // directory between commands (the script prints a marker with its final PWD).
+            const cmd = String(args.command || '').trim();
+            const startCwd = String(args.cwd || '').trim() || root || '';
+            if (!cmd) { json(res, { ok: true, output: '', cwd: startCwd, exitCode: 0 }); return; }
+            const script = [
+              'cd ' + q(startCwd) + ' 2>/dev/null || cd "$HOME" 2>/dev/null || true',
+              '{',
+              cmd,
+              '} 2>&1',
+              '__rfm_rc=$?',
+              'printf "\\n__RFM_CWD__%s\\n" "$PWD"',
+              'exit $__rfm_rc',
+            ].join('\n');
+            const r = await sshRun(script, conn, 120000);
+            let output = r.out || '';
+            let cwd = '';
+            const idx = output.lastIndexOf('__RFM_CWD__');
+            if (idx >= 0) {
+              const rest = output.slice(idx + '__RFM_CWD__'.length);
+              const nl = rest.indexOf('\n');
+              cwd = (nl >= 0 ? rest.slice(0, nl) : rest).trim();
+              output = output.slice(0, idx).replace(/\n$/, '');
+            }
+            if (r.err && r.err.trim()) output += (output ? '\n' : '') + r.err.trim();
+            json(res, { ok: true, output, cwd: cwd || startCwd, exitCode: r.code });
           } else {
             json(res, { ok: false, error: 'unknown action' }, 400);
           }
